@@ -241,7 +241,7 @@ def recursive_upsample(lift, extractor, img_t):
 # ---------------------- 参数 & 主流程 ----------------------
 def parse_args():
     p = argparse.ArgumentParser('Single-image recursive PCA inference')
-    p.add_argument('--weight', default='lift_runs/clip_b16/lift_30.pth', type=str,
+    p.add_argument('--weight', default='lift_runs/clip_b16/lift_16.pth', type=str,
                    help='LiFT 权重 .pth 文件路径')
     p.add_argument('--image',  default='asset/img2.jpg', type=str,
                    help='单张遥感影像路径')

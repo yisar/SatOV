@@ -210,7 +210,7 @@ def main():
     ]
 
     # ===== LiFT 配置（写死，参考 infer.py 逻辑） =====
-    LIFT_WEIGHT            = "lift_runs/clip_b16/lift_30.pth"
+    LIFT_WEIGHT            = "lift_runs/clip_b16/lift_20.pth"
     LIFT_USE_ATTENDER      = True
     LIFT_NUM_CONNECTED     = 5
     LIFT_ATTENDER_CONV_RES = True
