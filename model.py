@@ -5,9 +5,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 import open_clip
 from dino_splat_ov.gsup import GaussianUpsamplerWrapper
-from satup.model import SatUp
+from satup.lift import LiFT  # ← 新增：LiFT 递归上采样模型
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
+
+# ===== 常量（与 infer.py 保持一致） =====
+MAX_RECURSIVE_SIZE = 128
+MAX_RECURSIVE_STEP = 5
+# ========================================
 
 
 class CLIPResQQ(nn.Module):
@@ -23,6 +28,12 @@ class CLIPResQQ(nn.Module):
         use_resclip: bool = True,
         resclip_alpha: float = 0.5,  # 残差融合权重
         resclip_layer: int = -2,     # 提取中间层 (-2 表示倒数第二层)
+        # ===== LiFT 相关参数（新增） =====
+        lift_weight: str = "lift.pth",           # LiFT 权重路径
+        lift_use_attender: bool = True,
+        lift_num_connected: int = 5,
+        lift_attender_conv_res: bool = True,
+        lift_attender_low_mem: bool = False,
     ):
         super().__init__()
         self.device = torch.device(device)
@@ -30,6 +41,7 @@ class CLIPResQQ(nn.Module):
         self.use_resclip = use_resclip
         self.resclip_alpha = resclip_alpha
         self.resclip_layer = resclip_layer
+        self.upsampler = upsampler  # ← 保存 upsampler 类型便于 _stem 中判断
 
         # 1. 加载 OpenCLIP 模型
         pretrained_tag = "openai" if "laion" not in name else "laion2b_s34b_b88k"
@@ -56,13 +68,27 @@ class CLIPResQQ(nn.Module):
                 .to(self.device)
                 .eval()
             )
-        elif upsampler == "satup":
-            self.up = SatUp(dim=128, v_dim=768).to(self.device)
-            ckpt = torch.load("satup.pth", map_location=self.device)
-            self.up.load_state_dict(ckpt, strict=True)
-            self.up.eval()
         elif upsampler == "gsup":
             self.up = GaussianUpsamplerWrapper()
+        elif upsampler == "lift":
+            # ===== 新增：LiFT 递归上采样模型 =====
+            patch_size = self.visual.conv1.kernel_size[0]
+            self.up = LiFT(
+                self.feat_dim,          # channel
+                patch_size,             # patch
+                pre_shape=False,
+                post_shape=False,
+                use_attender=lift_use_attender,
+                num_connected=lift_num_connected,
+                attender_conv_res=lift_attender_conv_res,
+                attender_low_mem=lift_attender_low_mem,
+            ).to(self.device)
+            ckpt = torch.load(lift_weight, map_location=self.device)
+            self.up.load_state_dict(ckpt, strict=True)
+            self.up.eval()
+            # =====================================
+        else:
+            raise ValueError(f"Unknown upsampler: {upsampler}")
 
         # 4. 视觉投影层 (1x1 conv)
         self.v_proj = nn.Conv2d(self.feat_dim, self.embed_dim, 1).to(self.device)
@@ -161,12 +187,7 @@ class CLIPResQQ(nn.Module):
         for i in range(num_layers - 1):
             # 对于倒数第二层，我们需要提取其 Query-Key 注意力
             if self.use_resclip and i == num_layers + self.resclip_layer:
-                # 手动计算该层的 Query-Key 注意力
                 block = blocks[i]
-                # 获取该层的 Q 和 K
-                # 注意：这里需要进入 block 内部计算，但为了不破坏原有结构，我们复制一份计算逻辑
-                # 更简洁的方式是直接使用 block 的 forward，但我们需要的是注意力矩阵，而不是输出
-                # 这里采用与原始 CLIP 一致的计算方式
                 x_norm_mid = block.ln_1(x_tokens)
                 attn_mid = block.attn
                 qkv_mid = F.linear(x_norm_mid, attn_mid.in_proj_weight, attn_mid.in_proj_bias)
@@ -179,11 +200,9 @@ class CLIPResQQ(nn.Module):
                 q_mid = q_mid.view(B_mid, N_mid, num_heads_mid, head_dim_mid).transpose(1, 2)
                 k_mid = k_mid.view(B_mid, N_mid, num_heads_mid, head_dim_mid).transpose(1, 2)
 
-                # 计算 Query-Key 互相关注意力 (非最终层具有空间定位能力)
                 mid_attn_matrix = (q_mid @ k_mid.transpose(-2, -1)) * (head_dim_mid ** -0.5)
                 intermediate_attn = mid_attn_matrix.softmax(dim=-1)
 
-                # 继续正常的前向传播
                 x_tokens = block(x_tokens)
             else:
                 x_tokens = blocks[i](x_tokens)
@@ -199,7 +218,7 @@ class CLIPResQQ(nn.Module):
         num_heads = attn.num_heads
         head_dim = D // num_heads
 
-        q = q.view(B, N, num_heads, head_dim).transpose(1, 2)  # [B, heads, N, hd]
+        q = q.view(B, N, num_heads, head_dim).transpose(1, 2)
         v = v.view(B, N, num_heads, head_dim).transpose(1, 2)
 
         # 3.1 计算原始的 Query-Query 自注意力 (ClearCLIP)
@@ -208,26 +227,17 @@ class CLIPResQQ(nn.Module):
 
         # 3.2 如果启用 ResCLIP，进行残差融合
         if self.use_resclip and intermediate_attn is not None:
-            # 中间层注意力是 [B, heads_mid, N, N]，需要确保与当前注意力形状一致
-            # 如果中间层的 head 数量不同，需要进行平均或投影
             if intermediate_attn.shape[1] != num_heads:
-                # 如果 heads 数量不同，在 head 维度进行平均
                 intermediate_attn = intermediate_attn.mean(dim=1, keepdim=True)
                 intermediate_attn = intermediate_attn.expand(-1, num_heads, -1, -1)
 
-            # 将中间层注意力移到与当前张量相同的设备和数据类型
             intermediate_attn = intermediate_attn.to(device=attn_matrix_qq.device, dtype=attn_matrix_qq.dtype)
 
-            # 残差融合: 新的注意力 = (1 - alpha) * 最后层注意力 + alpha * 中间层注意力
-            # 注意：这里使用残差连接的思想，融合两种注意力
             attn_matrix_fused = (1 - self.resclip_alpha) * attn_matrix_qq + self.resclip_alpha * intermediate_attn
-            # 重新归一化
             attn_matrix_fused = attn_matrix_fused / (attn_matrix_fused.sum(dim=-1, keepdim=True) + 1e-8)
 
-            # 使用融合后的注意力对 Value 进行加权
             attn_out = (attn_matrix_fused @ v).transpose(1, 2).reshape(B, N, -1)
         else:
-            # 原始 ClearCLIP 路径
             attn_out = (attn_matrix_qq @ v).transpose(1, 2).reshape(B, N, -1)
 
         x_feat = F.linear(attn_out, attn.out_proj.weight, attn.out_proj.bias)
@@ -242,15 +252,50 @@ class CLIPResQQ(nn.Module):
         features = debiased_patches.permute(0, 2, 1).reshape(B, self.feat_dim, grid_h, grid_w)
         return features
 
+    def _lift_recursive_upsample(self, x: torch.Tensor):
+        """
+        参照 infer.py 的 recursive_upsample：
+        - img_4x = x[::4, ::4] 作为低分辨率输入（如 448→112）
+        - full_guide = lift.image_convs(x) 作为引导信号
+        - 从 cur_feat 开始，每步 ×2 直到 MAX_RECURSIVE_SIZE 或 MAX_RECURSIVE_STEP
+        - 最后插值到输入 (H, W)
+        """
+        B, C, H, W = x.shape
+
+        img_4x = x[:, :, ::4, ::4]                        # 1/4 降采样输入
+        full_guide = self.up.image_convs(x)               # 引导信号（保持 448 空间）
+        cur_feat = self._extract_clearclip_features(img_4x)  # [B, feat_dim, h, w]
+        cur_size = cur_feat.shape[-1]
+        step = 0
+
+        while cur_size < MAX_RECURSIVE_SIZE and step < MAX_RECURSIVE_STEP:
+            step += 1
+            next_size = cur_size * 2
+            imgs_2 = F.adaptive_max_pool2d(full_guide, (cur_size, cur_size))
+            imgs_1 = F.adaptive_max_pool2d(full_guide, (next_size, next_size))
+
+            x_in = cur_feat
+            x_cat = torch.cat([cur_feat, imgs_2], dim=1)
+            x_up = self.up.up1(x_cat, imgs_1)
+            logits = self.up.outc(x_up)
+            if getattr(self.up, "use_attender", False):
+                logits = self.up.attender(logits, x_in)
+
+            cur_feat = logits
+            cur_size = cur_feat.shape[-1]
+
+        # 对齐回输入空间尺寸
+        if cur_feat.shape[-2] != H or cur_feat.shape[-1] != W:
+            cur_feat = F.interpolate(
+                cur_feat, size=(H, W), mode="bilinear", align_corners=False
+            )
+        return cur_feat
+
     def _stem(self, x, hr_guide: Optional[torch.Tensor] = None):
         B, C, H, W = x.shape
 
-        # --- 针对 SatUp 的特殊处理 ---
-        if isinstance(self.up, SatUp):
-            lr_img = x
-            lr_features = self._extract_clearclip_features(lr_img)
-            up_features = self.up(lr_img, lr_features, output_size=(H, W))
-            return up_features
+        if self.upsampler == "lift" and self.up is not None:
+            return self._lift_recursive_upsample(x)
 
         # 通用流程
         lr_features = self._extract_clearclip_features(x)

@@ -243,7 +243,7 @@ def parse_args():
     p = argparse.ArgumentParser('Single-image recursive PCA inference')
     p.add_argument('--weight', default='lift_runs/clip_b16/lift_30.pth', type=str,
                    help='LiFT 权重 .pth 文件路径')
-    p.add_argument('--image',  default='data/AID/P0016654.jpg', type=str,
+    p.add_argument('--image',  default='asset/img2.jpg', type=str,
                    help='单张遥感影像路径')
     p.add_argument('--output', default='infer_result.png', type=str,
                    help='输出可视化 PNG 路径')
