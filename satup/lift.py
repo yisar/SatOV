@@ -1,7 +1,6 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import numpy as np
 
 
 # ============================================================
@@ -25,14 +24,9 @@ def residual_auto(x1, x2):
 
 
 # ============================================================
-# LocalAttender（与原版完全一致，保持不动）
+# LocalAttender（保持不动）
 # ============================================================
 class LocalAttender(nn.Module):
-    """
-    guide: [B, C_guide, H_out, W_out]   高分辨率
-    value: [B, C_value, H_in,  W_in ]   低分辨率
-    输出:  [B, C_value, H_out, W_out]
-    """
     def __init__(self, in_channels, num_connected=5, conv_res=True, low_mem=False):
         super().__init__()
         self.in_channels = in_channels
@@ -105,7 +99,7 @@ class LocalAttender(nn.Module):
 
 
 # ============================================================
-# DoubleConv（★修改：对齐原版，新增 residual + 1x1 one_by）
+# DoubleConv
 # ============================================================
 class DoubleConv(nn.Module):
     def __init__(self, in_channels, out_channels, residual=True, one_by=True):
@@ -126,34 +120,38 @@ class DoubleConv(nn.Module):
     def forward(self, x):
         out = self.double_conv(x)
         if self.residual:
-            # residual_auto 自动处理通道对齐（本例 conv_1 输入 64+32 -> 输出 32，会截断）
             out = residual_auto(x, out)
         return out
 
 
 # ============================================================
-# Up（★修改：把 residual/one_by 透传到 DoubleConv）
+# Up：guide 的唯一注入点就在 forward 里的 torch.cat
 # ============================================================
 class Up(nn.Module):
+    """
+    输入 x:     [B, C,   H,   W]
+    输入 guide: [B, 32, 2H,  2W]   ← 目标分辨率的高分辨率引导
+    输出:       [B, C, 2H,  2W]
+    """
     def __init__(self, in_channels, out_channels, residual=True, one_by=True):
         super().__init__()
         self.up = nn.ConvTranspose2d(
             in_channels, in_channels // 2, kernel_size=2, stride=2
         )
         self.conv_1 = DoubleConv(
-            in_channels // 2 + 32, out_channels // 2,
+            (in_channels // 2) + 32, out_channels // 2,
             residual=residual, one_by=one_by,
         )
 
     def forward(self, x, guide):
-        x = self.up(x)
-        x = torch.cat([x, guide], dim=1)
+        x = self.up(x)                       # [B, C, H, W] → [B, C//2, 2H, 2W]
+        x = torch.cat([x, guide], dim=1)     # ★ 注入 guide：此时空间已对齐 2H×2W
         x = self.conv_1(x)
         return x
 
 
 # ============================================================
-# LiFT（★修改：支持迭代 + outc residual 修复）
+# LiFT
 # ============================================================
 class LiFT(nn.Module):
     def __init__(
@@ -166,19 +164,20 @@ class LiFT(nn.Module):
         num_connected=5,
         attender_conv_res=True,
         attender_low_mem=False,
-        iters=1,                 # ★新增：迭代次数
-        conv_residual=True,      # ★新增：DoubleConv residual
-        conv_one_by=True,        # ★新增：DoubleConv 1x1
+        iters=1,
+        conv_residual=True,
+        conv_one_by=True,
     ):
-        super(LiFT, self).__init__()
+        super().__init__()
         self.patch_size = patch_size
         self.pre_shape = pre_shape
         self.post_shape = post_shape
         self.use_attender = use_attender
         self.iters = iters
 
+        # ★ 关键：Up 的输入是纯 feat 通道（in_channels），不再 +32
         self.up1 = Up(
-            in_channels + 32, in_channels,
+            in_channels, in_channels,
             residual=conv_residual, one_by=conv_one_by,
         )
         self.outc = nn.Conv2d(in_channels // 2, in_channels, kernel_size=1)
@@ -191,6 +190,7 @@ class LiFT(nn.Module):
                 low_mem=attender_low_mem,
             )
 
+        # 全分辨率 CNN 引导编码器 [B,3,H,W] → [B,32,H,W]
         self.image_convs = nn.Sequential(
             nn.Conv2d(3, 32, kernel_size=3, padding=1, stride=1),
             nn.BatchNorm2d(32),
@@ -202,11 +202,7 @@ class LiFT(nn.Module):
 
         if patch_size % 2 != 0:
             raise ValueError("patch_size must be even, got {}".format(patch_size))
-        pool1 = patch_size // 2
-        self.down1 = nn.MaxPool2d(pool1, pool1)
-        self.down2 = nn.MaxPool2d(2, 2)
 
-    # [B, T, C] -> [B, C, H, W]
     def run_pre_shape(self, imgs, x):
         H = int(imgs.shape[2] / self.patch_size)
         W = int(imgs.shape[3] / self.patch_size)
@@ -214,32 +210,21 @@ class LiFT(nn.Module):
         x = x.reshape(x.shape[0], -1, H, W)
         return x
 
-    # [B, C, H, W] -> [B, T, C]
     def run_post_shape(self, x):
         x = x.reshape(x.shape[0], x.shape[1], -1)
         x = x.permute(0, 2, 1)
         return x
 
-    # ★新增：单步 upsampling（x 保持空间格式 [B, C, H, W]）
-    def single_step(self, imgs, x):
+    def single_step(self, x, guide_level):
         x_in = x
+        # ★ 已删除 torch.cat([x, guide_level]) —— Up.forward 内部才会 cat
+        x = self.up1(x, guide_level)
+        logits = self.outc(x)
 
-        # 1) 引导特征
-        guide = self.image_convs(imgs)      # [B, 32, H_img, W_img]
-        imgs_1 = self.down1(guide)          # 2*H_low
-        imgs_2 = self.down2(imgs_1)         # H_low
-
-        # 2) 上采样解码
-        x = torch.cat([x, imgs_2], dim=1)
-        x = self.up1(x, imgs_1)             # [B, in_channels//2, 2*H_low, 2*W_low]
-        logits = self.outc(x)               # [B, in_channels,  2*H_low, 2*W_low]
-
-        # 3) 局部注意力 或 residual（★修复：对齐原版）
         if self.use_attender:
             logits = self.attender(logits, x_in)
         else:
-            logits = residual_auto(x, logits)   # 原版 UPLiFTDecoder 的行为
-
+            logits = residual_auto(x, logits)
         return logits
 
     def enable_iterative(self, iters):
@@ -247,32 +232,26 @@ class LiFT(nn.Module):
         self.iters = iters
 
     def forward(self, imgs, x, iters=None, return_steps=False):
-        """
-        imgs: [B, 3, H_img, W_img]
-        x:    若 pre_shape=True  则 [B, T, C]
-              若 pre_shape=False 则 [B, C, H, W]
-        每次迭代会把分辨率提高 2 倍（imgs 也同步放大 2 倍）。
-        """
         n_iters = self.iters if iters is None else iters
-        assert n_iters > 0
 
-        # 第一步：pre_shape（从 patch tokens 转空间格式）
         if self.pre_shape:
             x = self.run_pre_shape(imgs, x)
 
-        # 迭代 upsampling
+        # 全分辨率 CNN 引导图，只算一次
+        full_guide = self.image_convs(imgs)
+
         steps = []
-        for i in range(n_iters):
-            if i > 0:
-                # 图像放大 2 倍，与 x 分辨率增长同步
-                imgs = F.interpolate(
-                    imgs, scale_factor=2, mode='bilinear', align_corners=False
-                )
-            x = self.single_step(imgs, x)
+        for _ in range(n_iters):
+            B, C, H, W = x.shape
+            target_h, target_w = H * 2, W * 2
+            # 采样到本轮输出的目标尺寸（= 2H×2W），与 up(x) 输出空间一致
+            guide_level = F.interpolate(
+                full_guide, size=(target_h, target_w), mode="nearest"
+            )
+            x = self.single_step(x, guide_level)
             if return_steps:
                 steps.append(x)
 
-        # 最后一步：post_shape（转回 tokens 格式）
         if self.post_shape:
             x = self.run_post_shape(x)
 
