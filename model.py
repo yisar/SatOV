@@ -3,6 +3,7 @@ from typing import Union, List, Optional
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import numpy as np
 import open_clip
 from dino_splat_ov.gsup import GaussianUpsamplerWrapper
 from satup.model import SatUp
@@ -24,6 +25,10 @@ class CLIPResQQ(nn.Module):
         use_resclip: bool = True,
         resclip_alpha: float = 0.5,
         resclip_layer: int = -2,
+        # ===== AMP / 光谱描述子参数（保留接口兼容） =====
+        use_amp: bool = False,
+        amp_lambda_att: float = 0.3,
+        amp_descriptor_dim: int = 24,
     ):
         super().__init__()
         self.device = torch.device(device)
@@ -32,6 +37,10 @@ class CLIPResQQ(nn.Module):
         self.use_resclip = use_resclip
         self.resclip_alpha = resclip_alpha
         self.resclip_layer = resclip_layer
+
+        self.use_amp = use_amp
+        self.amp_lambda_att = amp_lambda_att
+        self.amp_descriptor_dim = amp_descriptor_dim
 
         # 1. 加载 OpenCLIP 模型
         pretrained_tag = "openai" if "laion" not in name else "laion2b_s34b_b88k"
@@ -60,7 +69,7 @@ class CLIPResQQ(nn.Module):
             )
         elif upsampler == "satup":
             self.up = SatUp(dim=128, v_dim=768).to(self.device)
-            ckpt_path = "satup.pth" if os.path.exists("satup.pth") else os.path.join(ROOT, "satup.pth")
+            ckpt_path = os.path.join(ROOT, "satup.pth") if not os.path.exists("satup.pth") else "satup.pth"
             ckpt = torch.load(ckpt_path, map_location=self.device)
             self.up.load_state_dict(ckpt, strict=True)
             self.up.eval()
@@ -85,9 +94,10 @@ class CLIPResQQ(nn.Module):
         # 6. 初始化零样本分类器
         self._init_zeroshot_classifier()
 
-    def extract_patch_features(self, images: torch.Tensor):
+    def extract_patch_features(self, images: torch.Tensor, hsi_descriptors: Optional[torch.Tensor] = None):
         images = images.to(self.device)
-        return self._extract_clearclip_features(images)
+        lr_features = self._extract_clearclip_features(images)
+        return lr_features
 
     @torch.no_grad()
     def _init_zeroshot_classifier(self):
@@ -107,6 +117,43 @@ class CLIPResQQ(nn.Module):
         weights = torch.stack(final_text_embeds, dim=1).to(self.device)
         self.zeroshot_weights = nn.Parameter(weights)
 
+    @staticmethod
+    def _extract_spectral_descriptors(hsi: np.ndarray, descriptor_dim: int = 24) -> np.ndarray:
+        if hsi.ndim == 3:
+            hsi = hsi.reshape(-1, hsi.shape[-1])
+        N, B = hsi.shape
+        hsi = hsi.astype(np.float64)
+        half_dim = max(1, descriptor_dim // 2)
+
+        # 视图 1：L2 归一化光谱上的 PCA
+        hsi_l2 = hsi / (np.linalg.norm(hsi, axis=1, keepdims=True) + 1e-8)
+        X1 = hsi_l2 - hsi_l2.mean(axis=0)
+        if N > 5000:
+            from sklearn.utils.extmath import randomized_svd
+            U1, S1, _ = randomized_svd(X1, n_components=half_dim, n_iter=3, random_state=42)
+        else:
+            U1, S1, _ = np.linalg.svd(X1, full_matrices=False)
+            U1 = U1[:, :half_dim]
+        view1 = U1 * S1[:half_dim]
+
+        # 视图 2：波段标准化光谱上的 PCA + shrinkage whitening
+        band_std = hsi.std(axis=0, keepdims=True) + 1e-8
+        hsi_std = (hsi - hsi.mean(axis=0, keepdims=True)) / band_std
+        X2 = hsi_std - hsi_std.mean(axis=0)
+        if N > 5000:
+            from sklearn.utils.extmath import randomized_svd
+            U2, S2, _ = randomized_svd(X2, n_components=half_dim, n_iter=3, random_state=42)
+        else:
+            U2, S2, _ = np.linalg.svd(X2, full_matrices=False)
+            U2 = U2[:, :half_dim]
+        lam = 1e-2 * S2[:half_dim].mean()
+        view2 = U2 * (S2[:half_dim] / (S2[:half_dim] + lam))
+
+        desc = np.concatenate([view1, view2], axis=1)
+        desc = desc / (np.linalg.norm(desc, axis=1, keepdims=True) + 1e-8)
+        return desc.astype(np.float32)
+
+    # ===================== 特征提取（不修改注意力，不做平滑） =====================
     def _extract_clearclip_features(self, img: torch.Tensor):
         B, C, H, W = img.shape
 
@@ -132,7 +179,7 @@ class CLIPResQQ(nn.Module):
         x_tokens = x_tokens + new_pos_embed
         x_tokens = self.visual.ln_pre(x_tokens)
 
-        # 2. Transformer 层（ResCLIP 中间层提取）
+        # 2. Transformer 层（ResCLIP 中间层提取，完全不动）
         blocks = self.visual.transformer.resblocks
         num_layers = len(blocks)
         intermediate_attn = None
@@ -155,7 +202,7 @@ class CLIPResQQ(nn.Module):
             else:
                 x_tokens = blocks[i](x_tokens)
 
-        # 3. 最后一层 Q-Q 注意力 + ResCLIP 融合
+        # 3. 最后一层 Q-Q 注意力 + ResCLIP 融合（完全不动）
         last_block = blocks[-1]
         x_norm = last_block.ln_1(x_tokens)
         attn = last_block.attn
@@ -195,20 +242,38 @@ class CLIPResQQ(nn.Module):
         features = debiased_patches.permute(0, 2, 1).reshape(B, self.feat_dim, grid_h, grid_w)
         return features
 
-    def _stem(self, x: torch.Tensor, hr_guide: Optional[torch.Tensor] = None):
+    def _stem(
+        self,
+        x: torch.Tensor,
+        hr_guide: Optional[torch.Tensor] = None,
+        hsi_descriptors: Optional[torch.Tensor] = None,
+    ):
         B, C, H, W = x.shape
-        lr_features = self._extract_clearclip_features(x)
 
         if isinstance(self.up, SatUp):
-            return self.up(x, lr_features, output_size=(H, W))
-        if self.up is not None:
-            return self.up(x, lr_features)
-        return F.interpolate(lr_features, size=(H, W), mode="bilinear", align_corners=False)
+            lr_img = x
+            lr_features = self._extract_clearclip_features(lr_img)
+            up_features = self.up(lr_img, lr_features, output_size=(H, W))
+            return up_features
 
-    def forward(self, images: torch.Tensor, hr_guide: Optional[torch.Tensor] = None):
+        lr_features = self._extract_clearclip_features(x)
+        guide = x
+        if self.up is not None:
+            up_features = self.up(guide, lr_features)
+        else:
+            up_features = F.interpolate(lr_features, size=(H, W), mode='bilinear', align_corners=False)
+        return up_features
+
+    def forward(
+        self,
+        images: torch.Tensor,
+        hr_guide: Optional[torch.Tensor] = None,
+        hsi_descriptors: Optional[torch.Tensor] = None,
+    ):
         features = self._stem(
             images.to(self.device),
             hr_guide=hr_guide.to(self.device) if hr_guide is not None else None,
+            hsi_descriptors=hsi_descriptors.to(self.device) if hsi_descriptors is not None else None,
         )
         features = self.v_proj(features)
         features = F.normalize(features, dim=1)
