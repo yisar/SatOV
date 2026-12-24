@@ -21,13 +21,38 @@ def load_hsi_rgb(hsi_path: str):
     ext = os.path.splitext(hsi_path)[1].lower()
     if ext == ".mat":
         import scipy.io as spio
-        mat = spio.loadmat(hsi_path)
-        data_keys = [k for k in mat.keys() if not k.startswith("__")]
-        hsi = mat[data_keys[0]].astype(np.float32)
+
+        try:
+            mat = spio.loadmat(hsi_path)
+            data_keys = [k for k in mat.keys() if not k.startswith("__")]
+            if not data_keys:
+                raise ValueError(f"MAT 文件中未找到数据变量: {hsi_path}")
+            hsi = mat[data_keys[0]].astype(np.float32)
+            wl = np.squeeze(mat["wl"]).tolist() if "wl" in mat else None
+        except NotImplementedError:
+            import h5py
+
+            with h5py.File(hsi_path, "r") as f:
+                data_keys = [k for k in f.keys() if not k.startswith("#")]
+                if not data_keys:
+                    raise ValueError(f"HDF5/MAT v7.3 文件中未找到数据变量: {hsi_path}")
+                raw = np.array(f[data_keys[0]], dtype=np.float32)
+                # MATLAB v7.3 常见存储为 [B, W, H] 或 [C, H, W]，统一转为 [H, W, B]
+                if raw.ndim == 3:
+                    hsi = np.transpose(raw, (2, 1, 0))
+                else:
+                    raise ValueError(f"期望 3D 高光谱数据，得到 {raw.shape}")
+
+                if "wl" in f:
+                    wl = np.array(f["wl"]).squeeze().tolist()
+                else:
+                    wl = None
+
         if hsi.ndim != 3:
             raise ValueError(f"期望 [H,W,B] 高光谱数据，得到 {hsi.shape}")
         ydim, xdim, zdim = hsi.shape
-        wl = np.squeeze(mat["wl"]).tolist() if "wl" in mat else np.linspace(430, 860, zdim).tolist()
+        if wl is None:
+            wl = np.linspace(430, 860, zdim).tolist()
 
         hsi_flat = hsi.reshape(-1, zdim)
         hsi_flat = hsi_flat / (hsi_flat.max() + 1e-8)
