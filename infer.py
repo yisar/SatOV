@@ -16,36 +16,71 @@ from HSI2RGB import HSI2RGB
 if not hasattr(np, "trapz"):
     np.trapz = np.trapezoid
 
+SUPPORTED_HSI_EXTS = {".mat", ".tif", ".tiff"}
 
-def load_hsi_rgb_and_spectral(hsi_path: str):
+
+def list_hsi_files(input_dir: str, recursive: bool = False):
+    """列出文件夹下所有支持的高光谱文件（排序，非递归/递归可选）"""
+    files = []
+    if recursive:
+        for root, _, fnames in os.walk(input_dir):
+            for fname in sorted(fnames):
+                ext = os.path.splitext(fname)[1].lower()
+                if ext in SUPPORTED_HSI_EXTS:
+                    files.append(os.path.join(root, fname))
+        files.sort()
+    else:
+        for name in sorted(os.listdir(input_dir)):
+            ext = os.path.splitext(name)[1].lower()
+            if ext in SUPPORTED_HSI_EXTS:
+                full = os.path.join(input_dir, name)
+                if os.path.isfile(full):
+                    files.append(full)
+    return files
+
+
+def load_hsi_rgb(hsi_path: str):
     ext = os.path.splitext(hsi_path)[1].lower()
     if ext == ".mat":
         import scipy.io as spio
+
         try:
             mat = spio.loadmat(hsi_path)
             data_keys = [k for k in mat.keys() if not k.startswith("__")]
+            if not data_keys:
+                raise ValueError(f"MAT 文件中未找到数据变量: {hsi_path}")
             hsi = mat[data_keys[0]].astype(np.float32)
             wl = np.squeeze(mat["wl"]).tolist() if "wl" in mat else None
         except NotImplementedError:
             import h5py
+
             with h5py.File(hsi_path, "r") as f:
                 data_keys = [k for k in f.keys() if not k.startswith("#")]
+                if not data_keys:
+                    raise ValueError(f"HDF5/MAT v7.3 文件中未找到数据变量: {hsi_path}")
                 raw = np.array(f[data_keys[0]], dtype=np.float32)
-                hsi = np.transpose(raw, (2, 1, 0)) if raw.ndim == 3 else raw
-                wl = np.array(f["wl"]).squeeze().tolist() if "wl" in f else None
+                if raw.ndim == 3:
+                    hsi = np.transpose(raw, (2, 1, 0))
+                else:
+                    raise ValueError(f"期望 3D 高光谱数据，得到 {raw.shape}")
 
-        H, W, B = hsi.shape
+                if "wl" in f:
+                    wl = np.array(f["wl"]).squeeze().tolist()
+                else:
+                    wl = None
+
+        if hsi.ndim != 3:
+            raise ValueError(f"期望 [H,W,B] 高光谱数据，得到 {hsi.shape}")
+        ydim, xdim, zdim = hsi.shape
         if wl is None:
-            wl = np.linspace(430, 860, B).tolist()
+            wl = np.linspace(430, 860, zdim).tolist()
 
-        hsi_flat = hsi.reshape(-1, B)
-        hsi_flat_norm = hsi_flat / (hsi_flat.max() + 1e-8)
-        rgb = HSI2RGB(wl, hsi_flat_norm, H, W, 65, 0.002)
+        hsi_flat = hsi.reshape(-1, zdim)
+        hsi_flat = hsi_flat / (hsi_flat.max() + 1e-8)
+        rgb = HSI2RGB(wl, hsi_flat, ydim, xdim, 65, 0.002)
         if rgb.max() > 1.0:
             rgb = rgb / 255.0
-        rgb = np.clip(rgb, 0.0, 1.0).astype(np.float32)
-        spectral = hsi_flat.astype(np.float32)
-        return rgb, spectral, (H, W, B)
+        return np.clip(rgb, 0.0, 1.0).astype(np.float32), (ydim, xdim, zdim)
 
     if ext in [".tif", ".tiff"]:
         import rasterio
@@ -54,9 +89,7 @@ def load_hsi_rgb_and_spectral(hsi_path: str):
         H, W, B = hsi.shape
         rgb = hsi[:, :, -3:].copy()
         rgb = (rgb - rgb.min()) / (rgb.max() - rgb.min() + 1e-8)
-        rgb = np.clip(rgb, 0.0, 1.0).astype(np.float32)
-        spectral = hsi.reshape(-1, B).astype(np.float32)
-        return rgb, spectral, (H, W, B)
+        return np.clip(rgb, 0.0, 1.0).astype(np.float32), (H, W, B)
 
     raise ValueError(f"不支持的高光谱格式: {ext}")
 
@@ -65,6 +98,7 @@ def load_hsi_rgb_and_spectral(hsi_path: str):
 def infer_single_hsi(
     hsi_path: str,
     out_save_path: str,
+    rgb_save_path: str,
     model: CLIPResQQ,
     device: str,
     window_size: int,
@@ -77,11 +111,15 @@ def infer_single_hsi(
     clip_norm = transforms.Normalize((0.4814, 0.4578, 0.4082), (0.2686, 0.2613, 0.2757))
     legend_colors = [tuple(ch / 255 for ch in rgb) for rgb in custom_palette]
 
-    rgb_np, spectral_full, (H, W, B) = load_hsi_rgb_and_spectral(hsi_path)
+    rgb_np, (H, W, _) = load_hsi_rgb(hsi_path)
     rgb_pil = Image.fromarray((rgb_np * 255).astype(np.uint8))
-    img_tensor = TF.to_tensor(rgb_pil).multiply(255).to(torch.uint8)
 
-    spectral_2d = spectral_full.reshape(H, W, B)  # [H, W, B]
+    # 保存 RGB proxy 中间图
+    os.makedirs(os.path.dirname(rgb_save_path), exist_ok=True)
+    rgb_pil.save(rgb_save_path)
+    print(f">>> 保存 RGB proxy: {rgb_save_path}")
+
+    img_tensor = TF.to_tensor(rgb_pil).multiply(255).to(torch.uint8)
 
     device_t = torch.device(device)
     all_probs = []
@@ -98,14 +136,6 @@ def infer_single_hsi(
             if crop_rgb.size != (win, win):
                 crop_rgb = crop_rgb.resize((win, win), Image.BILINEAR)
 
-            # 光谱 crop 与 RGB 保持相同窗口；越界时零填充
-            crop_spec = spectral_2d[y:y + win, x:x + win, :]
-            if crop_spec.shape[0] < win or crop_spec.shape[1] < win:
-                padded = np.zeros((win, win, B), dtype=np.float32)
-                padded[:crop_spec.shape[0], :crop_spec.shape[1]] = crop_spec
-                crop_spec = padded
-            spectral_tensor = torch.from_numpy(crop_spec.reshape(-1, B)).float().to(device_t)
-
             input_clip = transforms.Compose([
                 transforms.Resize((win, win)),
                 transforms.ToTensor(),
@@ -121,13 +151,12 @@ def infer_single_hsi(
             feat = model.extract_patch_features(input_clip)
             all_features.append(feat.squeeze(0).cpu())
 
-            output = model(input_clip, hr_guide=input_guide, hsi_spectral=spectral_tensor)
+            output = model(input_clip, hr_guide=input_guide)
             output = F.interpolate(output, size=(win, win), mode="bilinear", align_corners=False)
             probs = F.softmax(output, dim=1).squeeze(0)
             all_probs.append(probs.cpu())
             all_positions.append((y, x))
 
-    # ===== 以下聚合逻辑与原始实现完全一致 =====
     all_feats = torch.stack([f.to(device_t) for f in all_features], dim=0)
     N, D, Hf, Wf = all_feats.shape
 
@@ -160,6 +189,7 @@ def infer_single_hsi(
     max_idx = full_probs.argmax(dim=0).cpu().numpy()
     masks = torch.stack([torch.from_numpy(max_idx == i) for i in range(C)])
     seg_result = draw_segmentation_masks(img_tensor, masks, colors=custom_palette, alpha=1.0)
+    os.makedirs(os.path.dirname(out_save_path), exist_ok=True)
     TF.to_pil_image(seg_result).save(out_save_path)
     print(f">>> 保存分割结果: {out_save_path}")
 
@@ -169,28 +199,29 @@ def infer_single_hsi(
         ax[0].set_title("RGB Proxy")
         ax[0].axis("off")
         ax[1].imshow(seg_result.permute(1, 2, 0).numpy())
-        ax[1].set_title("CLIPResQQ + AMP")
+        ax[1].set_title("CLIPResQQ + SatUp")
         ax[1].axis("off")
         patches = [mpatches.Patch(color=legend_colors[i], label=classnames[i]) for i in range(C)]
         fig.legend(handles=patches, loc="center right", title="Land Cover Classes")
         plt.subplots_adjust(right=0.88)
         plt.show()
 
+    return rgb_np
+
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="CLIPResQQ + AMP 高光谱推理")
+    parser = argparse.ArgumentParser(description="CLIPResQQ 高光谱批量推理")
     default_device = "cuda" if torch.cuda.is_available() else "cpu"
     parser.add_argument("--device", type=str, default=default_device)
-    parser.add_argument("--hsi_path", type=str, required=True)
+    parser.add_argument(
+        "--hsi_path", type=str, required=True,
+        help="高光谱文件路径，或包含多个 .mat/.tif/.tiff 文件的文件夹路径",
+    )
     parser.add_argument("--output_dir", type=str, default="./res_output")
     parser.add_argument("--window_size", type=int, default=224)
     parser.add_argument("--stride", type=int, default=112)
+    parser.add_argument("--recursive", action="store_true", help="递归遍历子文件夹")
     parser.add_argument("--show_plot", action="store_true")
-    parser.add_argument("--use_amp", action="store_true", default=True)
-    parser.add_argument("--amp_num_prototypes", type=int, default=64)
-    parser.add_argument("--amp_global_prop", action="store_true", default=True)
-    parser.add_argument("--amp_local_prop", action="store_true", default=True)
-    parser.add_argument("--amp_prop_strength", type=float, default=0.2)
     return parser.parse_args()
 
 
@@ -215,34 +246,51 @@ def main():
         (160, 218, 57), (253, 231, 37),
     ]
 
-    model = CLIPResQQ(
-        "ViT-B-16",
-        classnames,
-        device=args.device,
-        upsampler="satup",
-        use_amp=args.use_amp,
-        amp_num_prototypes=args.amp_num_prototypes,
-        amp_global_prop=args.amp_global_prop,
-        amp_local_prop=args.amp_local_prop,
-        amp_prop_strength=args.amp_prop_strength,
-    )
+    model = CLIPResQQ("ViT-B-16", classnames, device=args.device, upsampler="satup")
     model.eval()
 
     os.makedirs(args.output_dir, exist_ok=True)
-    base_name = os.path.splitext(os.path.basename(args.hsi_path))[0]
-    out_path = os.path.join(args.output_dir, f"{base_name}_pred.png")
 
-    infer_single_hsi(
-        hsi_path=args.hsi_path,
-        out_save_path=out_path,
-        model=model,
-        device=args.device,
-        window_size=args.window_size,
-        stride=args.stride,
-        classnames=classnames,
-        custom_palette=custom_palette,
-        show_plot=args.show_plot,
-    )
+    if os.path.isdir(args.hsi_path):
+        hsi_files = list_hsi_files(args.hsi_path, recursive=args.recursive)
+        print(f">>> 在文件夹 {args.hsi_path} 中找到 {len(hsi_files)} 个高光谱文件")
+        if len(hsi_files) == 0:
+            print("!!! 未找到任何 .mat/.tif/.tiff 文件，退出。")
+            return
+    else:
+        hsi_files = [args.hsi_path]
+
+    ok, fail = 0, 0
+    for idx, hsi_path in enumerate(hsi_files, start=1):
+        base_name = os.path.splitext(os.path.basename(hsi_path))[0]
+        out_path = os.path.join(args.output_dir, f"{base_name}_pred.png")
+        rgb_path = os.path.join(args.output_dir, f"{base_name}_rgb.png")
+
+        print(f"\n=== [{idx}/{len(hsi_files)}] {hsi_path} ===")
+        try:
+            infer_single_hsi(
+                hsi_path=hsi_path,
+                out_save_path=out_path,
+                rgb_save_path=rgb_path,
+                model=model,
+                device=args.device,
+                window_size=args.window_size,
+                stride=args.stride,
+                classnames=classnames,
+                custom_palette=custom_palette,
+                show_plot=args.show_plot,
+            )
+            ok += 1
+        except Exception as e:
+            fail += 1
+            print(f"!!! 处理失败: {hsi_path}\n    {type(e).__name__}: {e}")
+            continue
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    print(f"\n=== 批量处理完成: 成功 {ok}, 失败 {fail} ===")
+    print(f"结果目录: {args.output_dir}")
 
 
 if __name__ == "__main__":
