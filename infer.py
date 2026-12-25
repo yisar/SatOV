@@ -17,49 +17,35 @@ if not hasattr(np, "trapz"):
     np.trapz = np.trapezoid
 
 
-def load_hsi_rgb(hsi_path: str):
+def load_hsi_rgb_and_spectral(hsi_path: str):
     ext = os.path.splitext(hsi_path)[1].lower()
     if ext == ".mat":
         import scipy.io as spio
-
         try:
             mat = spio.loadmat(hsi_path)
             data_keys = [k for k in mat.keys() if not k.startswith("__")]
-            if not data_keys:
-                raise ValueError(f"MAT 文件中未找到数据变量: {hsi_path}")
             hsi = mat[data_keys[0]].astype(np.float32)
             wl = np.squeeze(mat["wl"]).tolist() if "wl" in mat else None
         except NotImplementedError:
             import h5py
-
             with h5py.File(hsi_path, "r") as f:
                 data_keys = [k for k in f.keys() if not k.startswith("#")]
-                if not data_keys:
-                    raise ValueError(f"HDF5/MAT v7.3 文件中未找到数据变量: {hsi_path}")
                 raw = np.array(f[data_keys[0]], dtype=np.float32)
-                # MATLAB v7.3 常见存储为 [B, W, H] 或 [C, H, W]，统一转为 [H, W, B]
-                if raw.ndim == 3:
-                    hsi = np.transpose(raw, (2, 1, 0))
-                else:
-                    raise ValueError(f"期望 3D 高光谱数据，得到 {raw.shape}")
+                hsi = np.transpose(raw, (2, 1, 0)) if raw.ndim == 3 else raw
+                wl = np.array(f["wl"]).squeeze().tolist() if "wl" in f else None
 
-                if "wl" in f:
-                    wl = np.array(f["wl"]).squeeze().tolist()
-                else:
-                    wl = None
-
-        if hsi.ndim != 3:
-            raise ValueError(f"期望 [H,W,B] 高光谱数据，得到 {hsi.shape}")
-        ydim, xdim, zdim = hsi.shape
+        H, W, B = hsi.shape
         if wl is None:
-            wl = np.linspace(430, 860, zdim).tolist()
+            wl = np.linspace(430, 860, B).tolist()
 
-        hsi_flat = hsi.reshape(-1, zdim)
-        hsi_flat = hsi_flat / (hsi_flat.max() + 1e-8)
-        rgb = HSI2RGB(wl, hsi_flat, ydim, xdim, 65, 0.002)
+        hsi_flat = hsi.reshape(-1, B)
+        hsi_flat_norm = hsi_flat / (hsi_flat.max() + 1e-8)
+        rgb = HSI2RGB(wl, hsi_flat_norm, H, W, 65, 0.002)
         if rgb.max() > 1.0:
             rgb = rgb / 255.0
-        return np.clip(rgb, 0.0, 1.0).astype(np.float32), (ydim, xdim, zdim)
+        rgb = np.clip(rgb, 0.0, 1.0).astype(np.float32)
+        spectral = hsi_flat.astype(np.float32)
+        return rgb, spectral, (H, W, B)
 
     if ext in [".tif", ".tiff"]:
         import rasterio
@@ -68,7 +54,9 @@ def load_hsi_rgb(hsi_path: str):
         H, W, B = hsi.shape
         rgb = hsi[:, :, -3:].copy()
         rgb = (rgb - rgb.min()) / (rgb.max() - rgb.min() + 1e-8)
-        return np.clip(rgb, 0.0, 1.0).astype(np.float32), (H, W, B)
+        rgb = np.clip(rgb, 0.0, 1.0).astype(np.float32)
+        spectral = hsi.reshape(-1, B).astype(np.float32)
+        return rgb, spectral, (H, W, B)
 
     raise ValueError(f"不支持的高光谱格式: {ext}")
 
@@ -89,9 +77,11 @@ def infer_single_hsi(
     clip_norm = transforms.Normalize((0.4814, 0.4578, 0.4082), (0.2686, 0.2613, 0.2757))
     legend_colors = [tuple(ch / 255 for ch in rgb) for rgb in custom_palette]
 
-    rgb_np, (H, W, _) = load_hsi_rgb(hsi_path)
+    rgb_np, spectral_full, (H, W, B) = load_hsi_rgb_and_spectral(hsi_path)
     rgb_pil = Image.fromarray((rgb_np * 255).astype(np.uint8))
     img_tensor = TF.to_tensor(rgb_pil).multiply(255).to(torch.uint8)
+
+    spectral_2d = spectral_full.reshape(H, W, B)  # [H, W, B]
 
     device_t = torch.device(device)
     all_probs = []
@@ -108,6 +98,14 @@ def infer_single_hsi(
             if crop_rgb.size != (win, win):
                 crop_rgb = crop_rgb.resize((win, win), Image.BILINEAR)
 
+            # 光谱 crop 与 RGB 保持相同窗口；越界时零填充
+            crop_spec = spectral_2d[y:y + win, x:x + win, :]
+            if crop_spec.shape[0] < win or crop_spec.shape[1] < win:
+                padded = np.zeros((win, win, B), dtype=np.float32)
+                padded[:crop_spec.shape[0], :crop_spec.shape[1]] = crop_spec
+                crop_spec = padded
+            spectral_tensor = torch.from_numpy(crop_spec.reshape(-1, B)).float().to(device_t)
+
             input_clip = transforms.Compose([
                 transforms.Resize((win, win)),
                 transforms.ToTensor(),
@@ -123,12 +121,13 @@ def infer_single_hsi(
             feat = model.extract_patch_features(input_clip)
             all_features.append(feat.squeeze(0).cpu())
 
-            output = model(input_clip, hr_guide=input_guide)
+            output = model(input_clip, hr_guide=input_guide, hsi_spectral=spectral_tensor)
             output = F.interpolate(output, size=(win, win), mode="bilinear", align_corners=False)
             probs = F.softmax(output, dim=1).squeeze(0)
             all_probs.append(probs.cpu())
             all_positions.append((y, x))
 
+    # ===== 以下聚合逻辑与原始实现完全一致 =====
     all_feats = torch.stack([f.to(device_t) for f in all_features], dim=0)
     N, D, Hf, Wf = all_feats.shape
 
@@ -170,7 +169,7 @@ def infer_single_hsi(
         ax[0].set_title("RGB Proxy")
         ax[0].axis("off")
         ax[1].imshow(seg_result.permute(1, 2, 0).numpy())
-        ax[1].set_title("CLIPResQQ + SatUp")
+        ax[1].set_title("CLIPResQQ + AMP")
         ax[1].axis("off")
         patches = [mpatches.Patch(color=legend_colors[i], label=classnames[i]) for i in range(C)]
         fig.legend(handles=patches, loc="center right", title="Land Cover Classes")
@@ -179,7 +178,7 @@ def infer_single_hsi(
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="CLIPResQQ 高光谱推理")
+    parser = argparse.ArgumentParser(description="CLIPResQQ + AMP 高光谱推理")
     default_device = "cuda" if torch.cuda.is_available() else "cpu"
     parser.add_argument("--device", type=str, default=default_device)
     parser.add_argument("--hsi_path", type=str, required=True)
@@ -187,6 +186,11 @@ def parse_args():
     parser.add_argument("--window_size", type=int, default=224)
     parser.add_argument("--stride", type=int, default=112)
     parser.add_argument("--show_plot", action="store_true")
+    parser.add_argument("--use_amp", action="store_true", default=True)
+    parser.add_argument("--amp_num_prototypes", type=int, default=64)
+    parser.add_argument("--amp_global_prop", action="store_true", default=True)
+    parser.add_argument("--amp_local_prop", action="store_true", default=True)
+    parser.add_argument("--amp_prop_strength", type=float, default=0.2)
     return parser.parse_args()
 
 
@@ -211,7 +215,17 @@ def main():
         (160, 218, 57), (253, 231, 37),
     ]
 
-    model = CLIPResQQ("ViT-B-16", classnames, device=args.device, upsampler="satup")
+    model = CLIPResQQ(
+        "ViT-B-16",
+        classnames,
+        device=args.device,
+        upsampler="satup",
+        use_amp=args.use_amp,
+        amp_num_prototypes=args.amp_num_prototypes,
+        amp_global_prop=args.amp_global_prop,
+        amp_local_prop=args.amp_local_prop,
+        amp_prop_strength=args.amp_prop_strength,
+    )
     model.eval()
 
     os.makedirs(args.output_dir, exist_ok=True)
